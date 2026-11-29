@@ -1,5 +1,7 @@
 import Foundation
 
+/// Streams live Apple Music system logs while catching up on the last 15 minutes of history.
+/// Live entries are buffered during catch-up, then merged and deduplicated with history before firing `onReady`.
 @MainActor
 final class MusicLogMonitor {
     var onEntry: ((MusicLogEntry, Bool) -> Void)?
@@ -13,9 +15,7 @@ final class MusicLogMonitor {
         var stdoutEnded = false
         var stderrEnded = false
         var status: Int32?
-        var lines = 0
-        var decoded = 0
-        var failures = 0
+        var summary = StdoutSummary()
         var stderr: [String] = []
 
         init(historical: Bool) { self.historical = historical }
@@ -24,7 +24,7 @@ final class MusicLogMonitor {
     private var sessions: [UUID: Session] = [:]
     private var buffered: [MusicLogEntry] = []
     private var catchingUp = true
-    private var historicalEntries: [MusicLogEntry] = []
+    // Incremented on every stop/restart to discard late callbacks from superseded subprocesses.
     private var generation = 0
 
     private static let predicate = """
@@ -40,7 +40,6 @@ final class MusicLogMonitor {
         eventMessage CONTAINS "removed all player items" OR
         eventMessage CONTAINS "PlayerController state did change:")
         """
-
 
     func start(processID: Int32) {
         stop()
@@ -64,7 +63,6 @@ final class MusicLogMonitor {
         }
         sessions.removeAll()
         buffered.removeAll()
-        historicalEntries.removeAll()
     }
 
     private func launch(_ arguments: [String], historical: Bool, token: Int) {
@@ -79,26 +77,45 @@ final class MusicLogMonitor {
         process.standardOutput = output
         process.standardError = errors
         sessions[id] = session
+        let stdoutParser = StdoutParser(historical: historical)
+        let stderrCollector = StderrCollector(historical: historical)
         do {
-            for (pipe, isError) in [(output, false), (errors, true)] {
-                let reader = try LogPipeReader(handle: pipe.fileHandleForReading, onLine: { [weak self] line in
-                    DispatchQueue.main.async { [weak self] in
-                        self?.receive(line, id: id, isError: isError, token: token)
+            let stdoutReader = try LogPipeReader(handle: output.fileHandleForReading, onLine: { [weak self] line in
+                guard let entry = stdoutParser.consume(line) else { return }
+                DispatchQueue.main.async { [weak self] in
+                    self?.receiveLive(entry, token: token)
+                }
+            }, onEnd: { [weak self] error in
+                let summary = stdoutParser.finish()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == token, let session = self.sessions[id] else { return }
+                    if let error {
+                        MusicDiagnostics.log("PIPE_READ_FAILED", error)
+                        self.onError?(String(localized: "Read failed"))
+                        return
                     }
-                }, onEnd: { [weak self] error in
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.generation == token, let session = self.sessions[id] else { return }
-                        if let error {
-                            MusicDiagnostics.log("PIPE_READ_FAILED", error)
-                            self.onError?(String(localized: "Read failed"))
-                            return
-                        }
-                        if isError { session.stderrEnded = true } else { session.stdoutEnded = true }
-                        self.finishIfReady(id: id)
+                    session.summary = summary
+                    session.stdoutEnded = true
+                    self.finishIfReady(id: id)
+                }
+            })
+            let stderrReader = try LogPipeReader(handle: errors.fileHandleForReading, onLine: { line in
+                stderrCollector.consume(line)
+            }, onEnd: { [weak self] error in
+                let stderrLines = stderrCollector.finish()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.generation == token, let session = self.sessions[id] else { return }
+                    if let error {
+                        MusicDiagnostics.log("PIPE_READ_FAILED", error)
+                        self.onError?(String(localized: "Read failed"))
+                        return
                     }
-                })
-                session.readers.append(reader)
-            }
+                    session.stderr = stderrLines
+                    session.stderrEnded = true
+                    self.finishIfReady(id: id)
+                }
+            })
+            session.readers = [stdoutReader, stderrReader]
             process.terminationHandler = { [weak self] process in
                 let status = process.terminationStatus
                 DispatchQueue.main.async { [weak self] in
@@ -119,40 +136,12 @@ final class MusicLogMonitor {
         }
     }
 
-    private func receive(_ line: String, id: UUID, isError: Bool, token: Int) {
-        guard generation == token, let session = sessions[id] else { return }
-        let channel = session.historical ? "HISTORY" : "STREAM"
-        if isError {
-            if !line.isEmpty {
-                if session.stderr.count < 8 { session.stderr.append(line) }
-                MusicDiagnostics.log("\(channel)_STDERR", line)
-            }
-            return
-        }
-        session.lines += 1
-        if session.lines == 1 { MusicDiagnostics.log("\(channel)_FIRST_LINE", String(line.prefix(400))) }
-        guard line.first == "{" else {
-            if !line.isEmpty { MusicDiagnostics.log("\(channel)_TEXT", String(line.prefix(400))) }
-            return
-        }
-        do {
-            let data = Data(line.utf8)
-            // log show emits a final summary object, not a playback event.
-            if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-               object["finished"] != nil { return }
-            let entry = try JSONDecoder().decode(MusicLogEntry.self, from: data)
-            session.decoded += 1
-            if session.decoded == 1 || session.decoded.isMultiple(of: 500) {
-                MusicDiagnostics.log("\(channel)_PROGRESS", "lines=\(session.lines) decoded=\(session.decoded) failures=\(session.failures)")
-            }
-            if session.historical { historicalEntries.append(entry) }
-            else if catchingUp { buffered.append(entry) }
-            else { onEntry?(entry, false) }
-        } catch {
-            session.failures += 1
-            if session.failures <= 3 {
-                MusicDiagnostics.log("\(channel)_DECODE_FAILED", "\(error) | \(line.prefix(500))")
-            }
+    private func receiveLive(_ entry: MusicLogEntry, token: Int) {
+        guard generation == token else { return }
+        if catchingUp {
+            buffered.append(entry)
+        } else {
+            onEntry?(entry, false)
         }
     }
 
@@ -162,17 +151,24 @@ final class MusicLogMonitor {
         sessions.removeValue(forKey: id)
         for reader in session.readers { reader.stop() }
         let channel = session.historical ? "HISTORY" : "STREAM"
-        MusicDiagnostics.log("\(channel)_EXIT", "status=\(status) lines=\(session.lines) decoded=\(session.decoded) failures=\(session.failures)")
+        let summary = session.summary
+        MusicDiagnostics.log("\(channel)_EXIT", "status=\(status) lines=\(summary.lines) decoded=\(summary.decoded) failures=\(summary.failures)")
         guard status == 0 else {
             MusicDiagnostics.log("\(channel)_FAILED", "status=\(status); \(session.stderr.joined(separator: " "))")
             onError?(String(localized: "Log stopped"))
             return
         }
-        guard session.failures == 0 else {
-            onError?(String(localized: "Decode failed"))
+        guard session.historical else {
+            onError?(String(localized: "Log stopped"))
             return
         }
-        guard session.historical else { onError?(String(localized: "Log stopped")); return }
+        // Do not report ready if the companion live stream already exited before catch-up finished.
+        guard sessions.values.contains(where: { !$0.historical }) else {
+            MusicDiagnostics.log("HISTORY_ABORTED", "Live log stream is no longer active")
+            onError?(String(localized: "Log stopped"))
+            return
+        }
+        let historicalEntries = summary.entries
         let merged = (historicalEntries + buffered).enumerated().sorted {
             if $0.element.timestamp != $1.element.timestamp { return $0.element.timestamp < $1.element.timestamp }
             if $0.element.machTimestamp != $1.element.machTimestamp { return $0.element.machTimestamp < $1.element.machTimestamp }
@@ -180,17 +176,106 @@ final class MusicLogMonitor {
         }
         var seen = Set<LogIdentity>()
         var entries: [MusicLogEntry] = []
+        entries.reserveCapacity(merged.count)
         for (_, entry) in merged {
             if seen.insert(LogIdentity(entry)).inserted {
                 entries.append(entry)
                 onEntry?(entry, true)
             }
         }
-        MusicDiagnostics.log("HISTORY_END", "history=\(historicalEntries.count) bufferedLive=\(buffered.count) unique=\(seen.count)")
+        MusicDiagnostics.log("HISTORY_END", "history=\(historicalEntries.count) bufferedLive=\(buffered.count) unique=\(seen.count) skippedFailures=\(summary.failures)")
         buffered.removeAll()
-        historicalEntries.removeAll()
         catchingUp = false
         onReady?(entries)
+    }
+}
+
+private struct StdoutSummary: Sendable {
+    var entries: [MusicLogEntry] = []
+    var lines = 0
+    var decoded = 0
+    var failures = 0
+}
+
+/// Accessed exclusively on a single stdout `LogPipeReader`'s private serial dispatch queue.
+private final class StdoutParser: @unchecked Sendable {
+    private let historical: Bool
+    private let channel: String
+    private let decoder = JSONDecoder()
+    private var entries: [MusicLogEntry] = []
+    private var lines = 0
+    private var decoded = 0
+    private var failures = 0
+
+    init(historical: Bool) {
+        self.historical = historical
+        self.channel = historical ? "HISTORY" : "STREAM"
+    }
+
+    func consume(_ line: String) -> MusicLogEntry? {
+        lines += 1
+        if lines == 1 {
+            MusicDiagnostics.log("\(channel)_FIRST_LINE", String(line.prefix(400)))
+        }
+        guard line.first == "{" else {
+            if !line.isEmpty {
+                MusicDiagnostics.log("\(channel)_TEXT", String(line.prefix(400)))
+            }
+            return nil
+        }
+        let data = Data(line.utf8)
+        do {
+            let entry = try decoder.decode(MusicLogEntry.self, from: data)
+            decoded += 1
+            if decoded == 1 || decoded.isMultiple(of: 500) {
+                MusicDiagnostics.log("\(channel)_PROGRESS", "lines=\(lines) decoded=\(decoded) failures=\(failures)")
+            }
+            if historical {
+                entries.append(entry)
+                return nil
+            }
+            return entry
+        } catch {
+            // `log show` emits a final summary JSON object with a "finished" key, not a playback event.
+            if historical,
+               line.contains("\"finished\""),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               object["finished"] != nil {
+                return nil
+            }
+            // Skip occasional non-matching or malformed JSON lines instead of aborting the monitor.
+            failures += 1
+            if failures <= 3 {
+                MusicDiagnostics.log("\(channel)_DECODE_FAILED", "\(error) | \(line.prefix(500))")
+            }
+            return nil
+        }
+    }
+
+    func finish() -> StdoutSummary {
+        defer { entries.removeAll() }
+        return StdoutSummary(entries: entries, lines: lines, decoded: decoded, failures: failures)
+    }
+}
+
+/// Accessed exclusively on a single stderr `LogPipeReader`'s private serial dispatch queue.
+private final class StderrCollector: @unchecked Sendable {
+    private let channel: String
+    private var lines: [String] = []
+
+    init(historical: Bool) {
+        self.channel = historical ? "HISTORY" : "STREAM"
+    }
+
+    func consume(_ line: String) {
+        guard !line.isEmpty else { return }
+        if lines.count < 8 { lines.append(line) }
+        MusicDiagnostics.log("\(channel)_STDERR", line)
+    }
+
+    func finish() -> [String] {
+        defer { lines.removeAll() }
+        return lines
     }
 }
 

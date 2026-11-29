@@ -9,36 +9,16 @@ struct AudioOutputDevice: Equatable, Sendable {
 
 @MainActor
 final class AudioOutput {
-    var onDeviceChanged: (() -> Void)?
+    /// Invoked whenever the output device list or default output device changes.
+    /// The boolean parameter is `true` when the system default output device changed.
+    var onStateChanged: ((_ defaultDeviceChanged: Bool) -> Void)?
+
     private var listeners: [AudioObjectPropertySelector: AudioObjectPropertyListenerBlock] = [:]
+    private let worker = CoreAudioWorker()
     private(set) var devices: [AudioOutputDevice] = []
     private(set) var devicesError: String?
-
-    var deviceName: String? {
-        // Keep T nonoptional: Optional<AudioDeviceID> has the wrong size for Core Audio.
-        let device: AudioDeviceID
-        do {
-            device = try read(AudioObjectID(kAudioObjectSystemObject), Self.defaultDeviceAddress)
-        } catch {
-            MusicDiagnostics.log("OUTPUT_NAME_FAILED", "Default device ID: \(error)")
-            return nil
-        }
-        guard device != kAudioObjectUnknown else { return nil }
-        return name(for: device)
-    }
-
-    private func name(for device: AudioDeviceID) -> String? {
-        var property = address(kAudioObjectPropertyName)
-        var name: Unmanaged<CFString>?
-        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        let status = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &name)
-        guard status == noErr, let name else {
-            MusicDiagnostics.log("OUTPUT_NAME_FAILED", "device=\(device); status=\(status)")
-            return nil
-        }
-        // Core Audio transfers ownership of kAudioObjectPropertyName to the caller.
-        return name.takeRetainedValue() as String
-    }
+    private(set) var deviceName: String?
+    private(set) var isBluetoothOutput = false
 
     func start() {
         guard listeners.isEmpty else { return }
@@ -47,14 +27,12 @@ final class AudioOutput {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.refreshDevices()
-                    if selector == kAudioHardwarePropertyDefaultOutputDevice {
-                        self.onDeviceChanged?()
-                    }
+                    self.onStateChanged?(selector == kAudioHardwarePropertyDefaultOutputDevice)
                 }
             }
-            var property = address(selector)
+            var property = CoreAudioHelper.address(selector)
             let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &property,
-                                                            .main, listener)
+                                                             .main, listener)
             if status == noErr {
                 listeners[selector] = listener
             } else {
@@ -66,26 +44,36 @@ final class AudioOutput {
 
     func stop() {
         for (selector, listener) in listeners {
-            var property = address(selector)
+            var property = CoreAudioHelper.address(selector)
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &property, .main, listener)
         }
         listeners.removeAll()
     }
 
-    private func refreshDevices() {
+    func refreshDevices() {
         do {
-            let current: AudioDeviceID = try read(AudioObjectID(kAudioObjectSystemObject), Self.defaultDeviceAddress)
-            let identifiers: [AudioDeviceID] = try readArray(AudioObjectID(kAudioObjectSystemObject), address(kAudioHardwarePropertyDevices))
+            let current: AudioDeviceID = try CoreAudioHelper.read(AudioObjectID(kAudioObjectSystemObject),
+                                                                  CoreAudioHelper.defaultDeviceAddress)
+            if current != kAudioObjectUnknown {
+                deviceName = CoreAudioHelper.name(for: current)
+                isBluetoothOutput = CoreAudioHelper.isBluetooth(current)
+            } else {
+                deviceName = nil
+                isBluetoothOutput = false
+            }
+
+            let identifiers: [AudioDeviceID] = try CoreAudioHelper.readArray(AudioObjectID(kAudioObjectSystemObject),
+                                                                             CoreAudioHelper.address(kAudioHardwarePropertyDevices))
             var available: [AudioOutputDevice] = []
             for device in identifiers {
                 do {
-                    let transport: UInt32 = try read(device, address(kAudioDevicePropertyTransportType))
-                    guard transport != kAudioDeviceTransportTypeBluetooth,
-                          transport != kAudioDeviceTransportTypeBluetoothLE else { continue }
-                    let alive: UInt32 = try read(device, address(kAudioDevicePropertyDeviceIsAlive))
+                    // Exclude Bluetooth outputs because they do not support lossless sample-rate switching.
+                    guard !CoreAudioHelper.isBluetooth(device) else { continue }
+                    let alive: UInt32 = try CoreAudioHelper.read(device, CoreAudioHelper.address(kAudioDevicePropertyDeviceIsAlive))
                     guard alive != 0 else { continue }
-                    let streams: [AudioStreamID] = try readArray(device, address(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeOutput))
-                    guard !streams.isEmpty, let name = name(for: device) else { continue }
+                    let streams: [AudioStreamID] = try CoreAudioHelper.readArray(device, CoreAudioHelper.address(kAudioDevicePropertyStreams,
+                                                                                                                 scope: kAudioDevicePropertyScopeOutput))
+                    guard !streams.isEmpty, let name = CoreAudioHelper.name(for: device) else { continue }
                     available.append(AudioOutputDevice(id: device, name: name, isCurrent: device == current))
                 } catch {
                     // A device can disappear while the system's device list is being read.
@@ -94,10 +82,12 @@ final class AudioOutput {
             }
             devices = available.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             devicesError = nil
-            MusicDiagnostics.log("OUTPUT_DEVICES", "current=\(current); nonBluetoothOutputs=" + devices.map { "\($0.id):\($0.name)" }.joined(separator: "; "))
+            MusicDiagnostics.log("OUTPUT_DEVICES", "current=\(current) bt=\(isBluetoothOutput); nonBluetoothOutputs=" + devices.map { "\($0.id):\($0.name)" }.joined(separator: "; "))
         } catch {
             devices = []
             devicesError = error.localizedDescription
+            deviceName = nil
+            isBluetoothOutput = false
             MusicDiagnostics.log("OUTPUT_DEVICES_FAILED", String(describing: error))
         }
     }
@@ -108,20 +98,32 @@ final class AudioOutput {
         guard let selected = devices.first(where: { $0.id == device }) else { throw OutputError.noDevice }
         guard !selected.isCurrent else { return }
         var requested = device
-        try write(AudioObjectID(kAudioObjectSystemObject), Self.defaultDeviceAddress, &requested)
+        try CoreAudioHelper.write(AudioObjectID(kAudioObjectSystemObject), CoreAudioHelper.defaultDeviceAddress, &requested)
         MusicDiagnostics.log("OUTPUT_SELECT", "Requested system output: \(device) / \(selected.name)")
         refreshDevices()
+        onStateChanged?(false)
         // The default-device listener re-applies the current track's format.
     }
 
+    func apply(_ target: LosslessFormat) async throws -> LosslessFormat {
+        try await worker.apply(target)
+    }
+}
+
+/// Runs blocking Core Audio HAL reads/writes off the main actor and serializes switch operations.
+private actor CoreAudioWorker {
     /// Cancellation and default-device identity are checked again before every write.
     func apply(_ target: LosslessFormat) async throws -> LosslessFormat {
-        let device: AudioDeviceID = try read(AudioObjectID(kAudioObjectSystemObject), Self.defaultDeviceAddress)
+        let device: AudioDeviceID = try CoreAudioHelper.read(AudioObjectID(kAudioObjectSystemObject),
+                                                             CoreAudioHelper.defaultDeviceAddress)
         guard device != kAudioObjectUnknown else { throw OutputError.noDevice }
-        let streams: [AudioStreamID] = try readArray(device, address(kAudioDevicePropertyStreams, scope: kAudioDevicePropertyScopeOutput))
+        guard !CoreAudioHelper.isBluetooth(device) else { throw OutputError.bluetoothUnsupported }
+
+        let streams: [AudioStreamID] = try CoreAudioHelper.readArray(device, CoreAudioHelper.address(kAudioDevicePropertyStreams,
+                                                                                                     scope: kAudioDevicePropertyScopeOutput))
         guard let stream = streams.first else { throw OutputError.unsupported }
-        var physical: AudioStreamBasicDescription = try read(stream, address(kAudioStreamPropertyPhysicalFormat))
-        let formats: [AudioStreamRangedDescription] = try readArray(stream, address(kAudioStreamPropertyAvailablePhysicalFormats))
+        var physical: AudioStreamBasicDescription = try CoreAudioHelper.read(stream, CoreAudioHelper.address(kAudioStreamPropertyPhysicalFormat))
+        let formats: [AudioStreamRangedDescription] = try CoreAudioHelper.readArray(stream, CoreAudioHelper.address(kAudioStreamPropertyAvailablePhysicalFormats))
         MusicDiagnostics.log("OUTPUT_SUPPORTED", "device=\(device) stream=\(stream) physicalModes=" + formats.map {
             "\($0.mFormat.mBitsPerChannel)-bit \($0.mSampleRateRange.mMinimum)...\($0.mSampleRateRange.mMaximum) Hz / \($0.mFormat.mChannelsPerFrame)ch"
         }.joined(separator: "; "))
@@ -145,28 +147,29 @@ final class AudioOutput {
             MusicDiagnostics.log("OUTPUT_BIT_DEPTH", "Source \(target.bitDepth)-bit → supported output \(chosen.mBitsPerChannel)-bit")
         }
 
+        // Update nominal sample rate first, then set the matching physical PCM format and verify via readback.
         try ensureCurrent(device)
-        let rateAddress = address(kAudioDevicePropertyNominalSampleRate)
-        let rate: Float64 = try read(device, rateAddress)
+        let rateAddress = CoreAudioHelper.address(kAudioDevicePropertyNominalSampleRate)
+        let rate: Float64 = try CoreAudioHelper.read(device, rateAddress)
         MusicDiagnostics.log("OUTPUT_BEFORE", "device=\(device) stream=\(stream) nominal=\(rate) Hz physical=\(physical.mBitsPerChannel)-bit/\(physical.mSampleRate) Hz target=\(MusicDiagnostics.describe(target)) container=\(chosen.mBitsPerChannel)-bit")
         if abs(rate - target.sampleRate) > 0.5 {
             MusicDiagnostics.log("OUTPUT_SET_RATE", "device=\(device) \(rate) → \(target.sampleRate) Hz")
             var requestedRate = target.sampleRate
-            try write(device, rateAddress, &requestedRate)
+            try CoreAudioHelper.write(device, rateAddress, &requestedRate)
             try await waitForRate(device, target.sampleRate)
             MusicDiagnostics.log("OUTPUT_RATE_READY", "device=\(device) nominal=\(target.sampleRate) Hz")
         }
         try ensureCurrent(device)
-        physical = try read(stream, address(kAudioStreamPropertyPhysicalFormat))
+        physical = try CoreAudioHelper.read(stream, CoreAudioHelper.address(kAudioStreamPropertyPhysicalFormat))
         if abs(physical.mSampleRate - chosen.mSampleRate) > 0.5 ||
             physical.mBitsPerChannel != chosen.mBitsPerChannel {
             MusicDiagnostics.log("OUTPUT_SET_PHYSICAL", "stream=\(stream) \(physical.mBitsPerChannel)-bit/\(physical.mSampleRate) Hz → \(chosen.mBitsPerChannel)-bit/\(chosen.mSampleRate) Hz")
-            try write(stream, address(kAudioStreamPropertyPhysicalFormat), &chosen)
+            try CoreAudioHelper.write(stream, CoreAudioHelper.address(kAudioStreamPropertyPhysicalFormat), &chosen)
         }
         for _ in 0..<25 {
             try ensureCurrent(device)
-            let actual: AudioStreamBasicDescription = try read(stream, address(kAudioStreamPropertyPhysicalFormat))
-            let nominal: Float64 = try read(device, rateAddress)
+            let actual: AudioStreamBasicDescription = try CoreAudioHelper.read(stream, CoreAudioHelper.address(kAudioStreamPropertyPhysicalFormat))
+            let nominal: Float64 = try CoreAudioHelper.read(device, rateAddress)
             if abs(nominal - target.sampleRate) < 0.5,
                abs(actual.mSampleRate - target.sampleRate) < 0.5,
                actual.mBitsPerChannel == chosen.mBitsPerChannel {
@@ -181,7 +184,7 @@ final class AudioOutput {
     private func waitForRate(_ device: AudioDeviceID, _ rate: Double) async throws {
         for _ in 0..<25 {
             try ensureCurrent(device)
-            let actual: Float64 = try read(device, address(kAudioDevicePropertyNominalSampleRate))
+            let actual: Float64 = try CoreAudioHelper.read(device, CoreAudioHelper.address(kAudioDevicePropertyNominalSampleRate))
             if abs(actual - rate) < 0.5 { return }
             try await Task.sleep(for: .milliseconds(80))
         }
@@ -190,22 +193,46 @@ final class AudioOutput {
 
     private func ensureCurrent(_ device: AudioDeviceID) throws {
         try Task.checkCancellation()
-        let current: AudioDeviceID = try read(AudioObjectID(kAudioObjectSystemObject), Self.defaultDeviceAddress)
+        let current: AudioDeviceID = try CoreAudioHelper.read(AudioObjectID(kAudioObjectSystemObject),
+                                                              CoreAudioHelper.defaultDeviceAddress)
         guard device == current else { throw CancellationError() }
     }
+}
 
-    private static var defaultDeviceAddress: AudioObjectPropertyAddress {
+private enum CoreAudioHelper {
+    static var defaultDeviceAddress: AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
                                    mScope: kAudioObjectPropertyScopeGlobal,
                                    mElement: kAudioObjectPropertyElementMain)
     }
 
-    private func address(_ selector: AudioObjectPropertySelector,
-                         scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
+    static func address(_ selector: AudioObjectPropertySelector,
+                        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
     }
 
-    private func read<T>(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress) throws -> T {
+    static func name(for device: AudioDeviceID) -> String? {
+        var property = address(kAudioObjectPropertyName)
+        var name: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(device, &property, 0, nil, &size, &name)
+        guard status == noErr, let name else {
+            MusicDiagnostics.log("OUTPUT_NAME_FAILED", "device=\(device); status=\(status)")
+            return nil
+        }
+        // Core Audio transfers ownership of kAudioObjectPropertyName to the caller.
+        return name.takeRetainedValue() as String
+    }
+
+    static func isBluetooth(_ device: AudioDeviceID) -> Bool {
+        guard let transport: UInt32 = try? read(device, address(kAudioDevicePropertyTransportType)) else {
+            return false
+        }
+        return transport == kAudioDeviceTransportTypeBluetooth ||
+               transport == kAudioDeviceTransportTypeBluetoothLE
+    }
+
+    static func read<T>(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress) throws -> T {
         var property = property
         var size = UInt32(MemoryLayout<T>.size)
         let storage = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<T>.alignment)
@@ -215,7 +242,7 @@ final class AudioOutput {
         return storage.load(as: T.self)
     }
 
-    private func readArray<T>(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress) throws -> [T] {
+    static func readArray<T>(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress) throws -> [T] {
         var property = property
         var size: UInt32 = 0
         var status = AudioObjectGetPropertyDataSize(object, &property, 0, nil, &size)
@@ -229,7 +256,7 @@ final class AudioOutput {
                                          count: Int(size) / MemoryLayout<T>.stride))
     }
 
-    private func write<T>(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress, _ value: inout T) throws {
+    static func write<T>(_ object: AudioObjectID, _ property: AudioObjectPropertyAddress, _ value: inout T) throws {
         try Task.checkCancellation()
         var property = property
         var settable = DarwinBoolean(false)
@@ -243,13 +270,14 @@ final class AudioOutput {
     }
 }
 
-private enum OutputError: LocalizedError {
-    case noDevice, unsupported, readOnly, verification, coreAudio(OSStatus)
+private enum OutputError: LocalizedError, Sendable {
+    case noDevice, unsupported, bluetoothUnsupported, readOnly, verification, coreAudio(OSStatus)
 
     var errorDescription: String? {
         switch self {
         case .noDevice: String(localized: "No device")
         case .unsupported: String(localized: "Unsupported")
+        case .bluetoothUnsupported: String(localized: "BT unsupported")
         case .readOnly: String(localized: "Read-only")
         case .verification: String(localized: "Unverified")
         case .coreAudio: String(localized: "Setup failed")

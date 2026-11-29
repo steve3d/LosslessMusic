@@ -51,6 +51,7 @@ struct MusicLogTracker {
     private var reportPlayers: [String: String] = [:]
     private var insertionOrder: [String] = []
     private var blocks: [String: Block] = [:]
+    private var blockOrder: [String] = []
 
     mutating func reset() {
         self = Self()
@@ -72,25 +73,30 @@ struct MusicLogTracker {
         } else if message.contains("fpfs_ReportAudioPlaybackThroughFigLog:") {
             consumeALACReport(entry, historical: historical)
         } else if message.contains("AVPlayer [itemDidBecomeCurrent]"),
-                  let item = capture(#"current item:\S+ (I/[A-Z]+)\b"#, in: message),
-                  let player = capture(#"- player:(P/[A-Z]+)\b"#, in: message) {
+                  let itemMatch = message.firstMatch(of: #/current item:\S+ (I/[A-Z]+)\b/#),
+                  let playerMatch = message.firstMatch(of: #/- player:(P/[A-Z]+)\b/#) {
+            let item = String(itemMatch.1)
+            let player = String(playerMatch.1)
             MusicDiagnostics.log("TRACK", "\(playback.item ?? "nil") → \(item); cached=\(MusicDiagnostics.describe(format(for: item))) | \(message)", entry: entry, historical: historical)
             self.player = player
-            engine = capture(#"\[PL:([^\]]+)\]"#, in: message)
+            engine = message.firstMatch(of: #/\[PL:([^\]]+)\]/#).map { String($0.1) }
             playback.item = item
             playback.format = format(for: item)
             playback.state = .unknown
             playback.revision += 1
         } else if message.contains("removed all player items"),
-                  let source = capture(#"- player:(P/[A-Z]+)\b"#, in: message),
-                  player == nil || source == player {
+                  let sourceMatch = message.firstMatch(of: #/- player:(P/[A-Z]+)\b/#),
+                  player == nil || String(sourceMatch.1) == player {
+            let source = String(sourceMatch.1)
             MusicDiagnostics.log("QUEUE_CLEAR", "player=\(source); clear \(formats.count) item formats / \(blocks.count) pending blocks | \(message)", entry: entry, historical: historical)
             clearQueue()
         } else if message.contains("Received player event: playbackDidStart:"),
-                  let item = capture(#"\b(I/[A-Z]+)\b"#, in: message),
-                  let source = capture(#"\[PL:([^\]]+)\]"#, in: message),
-                  (source == engine && item == playback.item) ||
+                  let itemMatch = message.firstMatch(of: #/\b(I/[A-Z]+)\b/#),
+                  let sourceMatch = message.firstMatch(of: #/\[PL:([^\]]+)\]/#),
+                  (String(sourceMatch.1) == engine && String(itemMatch.1) == playback.item) ||
                   (engine == nil && playback.item == nil && playback.state == .unknown) {
+            let item = String(itemMatch.1)
+            let source = String(sourceMatch.1)
             // A resumed track need not repeat itemDidBecomeCurrent after the app launches.
             if engine == nil {
                 engine = source
@@ -112,7 +118,7 @@ struct MusicLogTracker {
                 playback.state = .stopped
                 playback.revision += 1
             } else if message.contains("Received player event: playbackDidStop:"),
-                      capture(#"\b(I/[A-Z]+)\b"#, in: message) == playback.item {
+                      message.firstMatch(of: #/\b(I/[A-Z]+)\b/#).map({ String($0.1) }) == playback.item {
                 MusicDiagnostics.log("STOP", "Cache retained | \(message)", entry: entry, historical: historical)
                 playback.state = .paused
             } else if message.contains("PlayerController state did change:") {
@@ -140,10 +146,10 @@ struct MusicLogTracker {
                   matchesEngine(entry.eventMessage) else { continue }
             let message = entry.eventMessage
             if message.contains("Received player event: playbackDidStart:"),
-               capture(#"\b(I/[A-Z]+)\b"#, in: message) == item {
+               message.firstMatch(of: #/\b(I/[A-Z]+)\b/#).map({ String($0.1) }) == item {
                 playback.state = .playing
             } else if message.contains("Received player event: playbackDidStop:"),
-                      capture(#"\b(I/[A-Z]+)\b"#, in: message) == item {
+                      message.firstMatch(of: #/\b(I/[A-Z]+)\b/#).map({ String($0.1) }) == item {
                 playback.state = .paused
             } else if message.contains("PlayerController state did change:"), message.contains(" -> paused") {
                 playback.state = .paused
@@ -171,6 +177,7 @@ struct MusicLogTracker {
         reportPlayers.removeAll()
         insertionOrder.removeAll()
         blocks.removeAll()
+        blockOrder.removeAll()
         playback.item = nil
         playback.format = nil
         playback.state = .stopped
@@ -179,45 +186,57 @@ struct MusicLogTracker {
 
     private mutating func consumeAlternates(_ entry: MusicLogEntry, historical: Bool) {
         let message = entry.eventMessage
-        guard let identifier = capture(#"fasb_log: \[(0x[0-9a-f]+:I/[A-Z]+\.\d+)\]"#, in: message),
-              let item = capture(#":(I/[A-Z]+\.\d+)\]"#, in: message) else { return }
+        guard let header = message.firstMatch(of: #/fasb_log: \[(0x[0-9a-f]+:(I/[A-Z]+\.\d+))\]/#) else { return }
+        let identifier = String(header.1)
+        let item = String(header.2)
         var block = blocks[identifier, default: Block()]
         for line in message.split(separator: "\n") {
             let text = line.trimmingCharacters(in: .whitespaces)
+            // Read only the full `Alternates:` section; ignore `Filtered Alternates`, which reflects the current output cap.
             if text == "Alternates:" {
                 block.inAlternates = true
             } else if text.hasPrefix("Filtered Alternates") {
                 block.inAlternates = false
             }
             if block.inAlternates,
-                      let value = capture(#"\[AudioGroup audio-alac-stereo-(\d+-\d+)\]"#, in: text) {
-                let parts = value.split(separator: "-")
-                if let rate = Double(parts[0]), let depth = UInt32(parts[1]), rate > 0, depth > 0 {
-                    let format = LosslessFormat(sampleRate: rate, bitDepth: depth)
-                    MusicDiagnostics.log("CANDIDATE", "item=\(item) ALAC \(MusicDiagnostics.describe(format))", entry: entry, historical: historical)
-                    block.highest = max(block.highest ?? format, format)
-                }
+               let match = text.firstMatch(of: #/\[AudioGroup audio-alac-stereo-(\d+)-(\d+)\]/#),
+               let rate = Double(match.1), let depth = UInt32(match.2), rate > 0, depth > 0 {
+                let format = LosslessFormat(sampleRate: rate, bitDepth: depth)
+                MusicDiagnostics.log("CANDIDATE", "item=\(item) ALAC \(MusicDiagnostics.describe(format))", entry: entry, historical: historical)
+                block.highest = max(block.highest ?? format, format)
             }
         }
         if message.contains("LOG COMPLETE") {
             blocks.removeValue(forKey: identifier)
+            if let index = blockOrder.firstIndex(of: identifier) {
+                blockOrder.remove(at: index)
+            }
             guard let highest = block.highest else { return }
             recordFormat(highest, for: item, source: "fullAlternates", entry: entry, historical: historical)
         } else {
-            if blocks.count > 128 { blocks.removeAll() }
+            if blocks[identifier] == nil {
+                blockOrder.append(identifier)
+            }
             blocks[identifier] = block
+            // Evict only the oldest stale unclosed blocks so active multi-chunk lists stay intact.
+            while blockOrder.count > 128 {
+                let expired = blockOrder.removeFirst()
+                blocks.removeValue(forKey: expired)
+            }
         }
     }
 
     private mutating func consumeALACReport(_ entry: MusicLogEntry, historical: Bool) {
         let message = entry.eventMessage
         guard message.contains("[Rendition Lossless]"),
-              capture(#"\[AudioFormat (qlac|alac)\b"#, in: message) != nil,
-              let item = capture(#"\|(I/[A-Z]+\.\d+)>"#, in: message),
-              let sourcePlayer = capture(#"\|(P/[A-Z]+)\]"#, in: message),
-              let rateText = capture(#"\[SampleRate (\d+)\]"#, in: message),
-              let depthText = capture(#"\[BitDepth (\d+)\]"#, in: message),
-              let rate = Double(rateText), let depth = UInt32(depthText), rate > 0, depth > 0 else { return }
+              message.firstMatch(of: #/\[AudioFormat (?:qlac|alac)\b/#) != nil,
+              let itemMatch = message.firstMatch(of: #/\|(I/[A-Z]+\.\d+)>/#),
+              let playerMatch = message.firstMatch(of: #/\|(P/[A-Z]+)\]/#),
+              let rateMatch = message.firstMatch(of: #/\[SampleRate (\d+)\]/#),
+              let depthMatch = message.firstMatch(of: #/\[BitDepth (\d+)\]/#),
+              let rate = Double(rateMatch.1), let depth = UInt32(depthMatch.1), rate > 0, depth > 0 else { return }
+        let item = String(itemMatch.1)
+        let sourcePlayer = String(playerMatch.1)
         reportPlayers[item] = sourcePlayer
         let format = LosslessFormat(sampleRate: rate, bitDepth: depth)
         MusicDiagnostics.log("ALAC_REPORT", "item=\(item); reported=\(MusicDiagnostics.describe(format))", entry: entry, historical: historical)
@@ -249,14 +268,6 @@ struct MusicLogTracker {
         guard matches.count == 1 else { return nil }
         return matches.first?.value
     }
-}
-
-private func capture(_ pattern: String, in text: String) -> String? {
-    guard let range = text.range(of: pattern, options: .regularExpression),
-          let expression = try? NSRegularExpression(pattern: pattern),
-          let match = expression.firstMatch(in: text, range: NSRange(range, in: text)),
-          let value = Range(match.range(at: 1), in: text) else { return nil }
-    return String(text[value])
 }
 
 // Live `log stream` can report an empty/missing bootUUID while persisted

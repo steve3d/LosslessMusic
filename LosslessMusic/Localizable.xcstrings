@@ -18,18 +18,18 @@
         }
       }
     },
-    "Decode failed" : {
+    "BT unsupported" : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Decode failed"
+            "value" : "BT unsupported"
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "解析失败"
+            "value" : "不支持蓝牙"
           }
         }
       }
@@ -66,6 +66,22 @@
         }
       }
     },
+    "Failed to restart log monitor" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Failed to restart log monitor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启日志监听失败"
+          }
+        }
+      }
+    },
     "Loading…" : {
       "localizations" : {
         "en" : {
@@ -94,6 +110,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "日志已停止"
+          }
+        }
+      }
+    },
+    "LosslessMusic could not restart Apple Music log monitoring (%@). Please check Apple Music or relaunch LosslessMusic." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "LosslessMusic could not restart Apple Music log monitoring (%@). Please check Apple Music or relaunch LosslessMusic."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法重新启动 Apple Music 日志监听（%@）。请检查 Apple Music 状态或重新打开 LosslessMusic。"
           }
         }
       }
@@ -142,6 +174,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "未启动"
+          }
+        }
+      }
+    },
+    "OK" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "OK"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "好"
           }
         }
       }
@@ -254,6 +302,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "等待播放"
+          }
+        }
+      }
+    },
+    "Restart Log Monitor" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Restart Log Monitor"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重启日志监听"
           }
         }
       }

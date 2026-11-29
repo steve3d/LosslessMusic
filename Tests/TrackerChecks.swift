@@ -1,5 +1,6 @@
 import Foundation
 
+/// Standalone checks for `MusicLogTracker` covering format selection, state transitions, startup recovery, and optional log replay.
 @main
 struct TrackerChecks {
     static func main() throws {
@@ -98,7 +99,19 @@ struct TrackerChecks {
         precondition(startup([report("I/AAA.01"), playing[2],
                               "Queue->Player synchronization completed [removed all player items] - player:P/ZZ 0x2"]).isPlaying,
                      "Recovered player identity must ignore an unrelated player's clear")
-        print("PASS: fragmented lists, filtered variants, preload, maximum, pause/resume, player-scoped clear, new process, playback states, reverse startup recovery, ALAC reports and resume without current event")
+
+        var fifoTracker = MusicLogTracker()
+        fifoTracker.consume(entry(current("I/ZZZ")))
+        fifoTracker.consume(entry("[PL:test] Received player event: playbackDidStart: I/ZZZ"))
+        for i in 0..<130 {
+            let hex = String(format: "0x%x", i + 1)
+            fifoTracker.consume(entry("fasb_log: [\(hex):I/STALE.\(i)]\nAlternates:\n{\n[AudioGroup audio-alac-stereo-44100-16]"))
+        }
+        fifoTracker.consume(entry("fasb_log: [0x999:I/ZZZ.01]\nAlternates:\n{\n[AudioGroup audio-alac-stereo-192000-24]"))
+        fifoTracker.consume(entry("fasb_log: [0xaaa:I/EXTRA.01]\nAlternates:\n{\n[AudioGroup audio-alac-stereo-44100-16]"))
+        fifoTracker.consume(entry("fasb_log: [0x999:I/ZZZ.01]\n}\nLOG COMPLETE"))
+        precondition(fifoTracker.playback.format == high, "FIFO eviction of stale blocks must not wipe active incomplete blocks")
+        print("PASS: fragmented lists, filtered variants, preload, maximum, pause/resume, player-scoped clear, new process, playback states, reverse startup recovery, ALAC reports, resume without current event, and FIFO block eviction")
 
         if CommandLine.arguments.count == 3 {
             try replay(log: CommandLine.arguments[1], expected: CommandLine.arguments[2])

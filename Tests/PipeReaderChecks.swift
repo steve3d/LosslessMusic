@@ -9,6 +9,7 @@ private final class Capture {
     var failure: String?
 }
 
+/// Standalone checks for `LogPipeReader` covering non-blocking stdout/stderr isolation, split UTF-8, and EOF flushing.
 @main
 struct PipeReaderChecks {
     @MainActor

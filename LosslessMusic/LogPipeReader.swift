@@ -37,9 +37,17 @@ final class LogPipeReader: @unchecked Sendable {
             }
             if count > 0 {
                 pending.append(contentsOf: bytes.prefix(count))
-                while let newline = pending.firstIndex(of: 10) {
-                    onLine(String(decoding: pending[..<newline], as: UTF8.self))
-                    pending.removeSubrange(...newline)
+                // Scan with a cursor and compact `pending` once per chunk to keep line splitting O(n).
+                var start = pending.startIndex
+                while start < pending.endIndex,
+                      let newline = pending[start...].firstIndex(of: 10) {
+                    onLine(String(decoding: pending[start..<newline], as: UTF8.self))
+                    start = pending.index(after: newline)
+                }
+                if start == pending.endIndex {
+                    pending.removeAll(keepingCapacity: true)
+                } else if start > pending.startIndex {
+                    pending.removeSubrange(pending.startIndex..<start)
                 }
             } else if count == 0 {
                 if !pending.isEmpty { onLine(String(decoding: pending, as: UTF8.self)) }

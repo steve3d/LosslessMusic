@@ -9,11 +9,11 @@ LosslessMusic is a lightweight macOS menu bar app that automatically adjusts you
 ## Features
 
 - Automatically follows the detected lossless format of the current track.
-- Displays the output device name, sample rate, and source bit depth in a compact menu.
+- Displays the output device name, sample rate, and source bit depth in a compact menu that updates live while open.
 - Switches the system output through **Output Devices**, with a checkmark beside the current device.
-- Updates the available device list when devices are connected or disconnected; Bluetooth devices are excluded.
+- Updates the available device list when devices are connected or disconnected; Bluetooth devices are excluded and display `BT unsupported` when selected as the system default.
 - Supports 16-bit sources on DACs that only offer 24-bit output.
-- Can recover playback information when launched while Music is already playing.
+- Can recover playback information when launched while Music is already playing, and automatically retries log monitoring up to 3 times if interrupted.
 - Runs in the menu bar, with no main window, Dock icon, account setup, or third-party dependencies.
 
 ## Requirements
@@ -39,9 +39,9 @@ Keep the project’s existing App Sandbox setting disabled; it is required by th
 
 ## Usage
 
-Click the menu bar icon to see the output device name and detected track format. Use **Output Devices** to switch the system output, or **Quit** to exit. Long device names can be viewed in full by hovering.
+Click the menu bar icon to see the output device name and detected track format. Use **Output Devices** to switch the system output, or **Quit** to exit. Output device and format changes update live while the menu is open.
 
-The app works in the background. Waiting messages mean it has not yet obtained the playback or format information it needs. If the current track has no known ALAC format, the output format stays unchanged.
+The app works in the background. Waiting messages mean it has not yet obtained the playback or format information it needs. If the current track has no known ALAC format, the output format stays unchanged. If log monitoring still fails after 3 automatic restart attempts, a red dot appears on the menu bar icon and a **Restart Log Monitor** option becomes available in the menu.
 
 The bit depth shown is the **source** bit depth. A 16-bit track can therefore still display `16-bit` while a 24-bit-only DAC uses 24-bit output.
 
